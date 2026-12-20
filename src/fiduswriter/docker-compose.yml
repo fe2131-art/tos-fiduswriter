@@ -1,0 +1,159 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Fidus Writer 4.1.22 is a collaborative online editor for
+    # academic writing, with citations, formulas and real-time
+    # co-editing. Packaged unmodified from the official
+    # fiduswriter/fiduswriter Docker Hub image, version-pinned
+    # for amd64 and arm64 (verified from the Docker Hub API),
+    # not latest. The image is about 594 MB (amd64) / 588 MB
+    # (arm64) per architecture. Licence: AGPL-3.0 (upstream
+    # LICENSE bundled verbatim as upstream-LICENSE.txt). This
+    # package is not affiliated with or endorsed by the Fidus
+    # Writer project (Lund Info AB); the name and logo are
+    # trademarks of Lund Info AB and are used here only to
+    # identify the unmodified software.
+    # One container; all state lives in the one app data folder
+    # below, so no external database or service is needed. The
+    # embedded SQLite database, documents, media files and
+    # configuration live in /data inside the container. The
+    # server is a single Granian ASGI process on container port
+    # 8000 (the upstream PORTS 4386 entry is only used when no
+    # address is given on the command line; this package passes
+    # 0.0.0.0:8000, so 8000 is the only port), and real-time
+    # collaboration runs over WebSocket on the same port.
+    image: fiduswriter/fiduswriter:4.1.22
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI only (8000 inside the container) at
+    # http://<NAS>:19197. Plain HTTP, so keep port 19197 on a
+    # trusted LAN only and never expose it directly to the
+    # internet (see the .lang).
+    ports:
+      - "19197:8000"
+    # App data folder: data/ holds the SQLite database
+    # (fiduswriter.sql), the media files, the generated
+    # configuration.py (with a random SECRET_KEY created by the
+    # upstream startproject command) and .secrets/ with the
+    # generated admin password below. Back the whole folder up;
+    # deleting it deletes the database, the accounts, the
+    # documents and everything in it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # Configuration by environment only; no credential is set
+    # here. The Django settings the upstream image generates by
+    # default are not production settings (DEBUG=True,
+    # TEST_SERVER=True, ALLOWED_HOSTS localhost only), so the
+    # entrypoint below appends production overrides to the
+    # generated configuration.py on first start (see there).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+    # The image runs as its own unprivileged user by design
+    # (Dockerfile: useradd --uid 999 fiduswriter, USER
+    # fiduswriter; the data directory and the application
+    # directory are owned by 999:999). This package keeps that
+    # uid/gid (999:999): no root, no extra capabilities, no
+    # privileged mode, no host networking, no devices, so no
+    # root exemption is needed. uid 1000 cannot be used here:
+    # the stock entrypoint must write setup-performed.info and
+    # create symlinks inside /fiduswriter, which is owned by
+    # 999 and mode 755, so any uid other than 999 (or root)
+    # fails the first boot. See the research file for the
+    # image-inspection evidence.
+    user: "999:999"
+    # The stock entrypoint (/etc/start-fiduswriter.sh) cannot
+    # be used as-is: it leaves the generated configuration.py
+    # at DEBUG=True with ALLOWED_HOSTS localhost only (a NAS
+    # LAN address would get HTTP 400), it never creates an
+    # admin account (the upstream install step is an interactive
+    # createsuperuser), and the generated SECRET_KEY is the
+    # only secret it handles. This package therefore wraps it
+    # with a small entrypoint that runs as the unprivileged app
+    # user (999:999, set above) and does, in order: generate
+    # a random admin password on first start (saved mode 600
+    # in the data folder as .secrets/admin-password.txt,
+    # reused on later starts, never logged); generate the
+    # configuration with the upstream startproject command
+    # (which creates a random SECRET_KEY) and append the
+    # production overrides DEBUG=False, TEST_SERVER=False,
+    # ALLOWED_HOSTS=['*'] and ADMINS=(('admin',
+    # 'admin@example.com'),) before moving it into the data
+    # folder and linking it back, so the setup and admin steps
+    # below already read the generated settings; run the
+    # database migrations and asset build
+    # (fiduswriter setup --no-force-transpile, the same setup
+    # the stock entrypoint runs); create the admin account with
+    # the upstream initadmin command (designed for automated
+    # installs: it creates the ADMINS superuser only when no
+    # users exist yet, so later starts are a no-op) using the
+    # generated password; then exec the stock entrypoint, which
+    # links the configuration, database and media files into
+    # /data and starts the server. No credential or key is
+    # packaged. Sign in as admin with the password in
+    # data/.secrets/admin-password.txt (see the .lang), then
+    # change it. Self-registration stays open as upstream
+    # ships it, but new accounts need an email verification
+    # link that is only printed to the container log unless an
+    # admin configures SMTP, so the admin normally creates
+    # accounts. Mail is only sent through an SMTP server an
+    # admin configures; nothing leaves the NAS by default.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        export PATH="/fiduswriter/venv/bin:$PATH"
+        export HOME=/home/fiduswriter
+        cd /fiduswriter
+        mkdir -p /data/.secrets
+        if [ ! -s /data/.secrets/admin-password.txt ]; then
+          head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /data/.secrets/admin-password.txt
+          chmod 600 /data/.secrets/admin-password.txt
+        fi
+        if [ ! -f /data/configuration.py ]; then
+          fiduswriter startproject
+          {
+            echo ""
+            echo "# TOS package overrides (appended on first start)."
+            echo "DEBUG = False"
+            echo "TEST_SERVER = False"
+            echo "ALLOWED_HOSTS = [\"*\"]"
+            echo "ADMINS = ((\"admin\", \"admin@example.com\"),)"
+          } >> /fiduswriter/configuration.py
+          mv /fiduswriter/configuration.py /data/configuration.py
+          ln -sf /data/configuration.py /fiduswriter/configuration.py
+        fi
+        fiduswriter setup --no-force-transpile
+        touch /fiduswriter/setup-performed.info
+        ADMIN_PASSWORD="$(cat /data/.secrets/admin-password.txt)" fiduswriter initadmin || true
+        exec /bin/sh /etc/start-fiduswriter.sh
+    # Third-party connection disclosure: by default the server
+    # sends nothing out and makes no update check and no
+    # telemetry. It only sends mail through an SMTP server an
+    # admin configures, and only contacts the citation, language
+    # tool, OJS, Git, PHPlist or payment services an admin
+    # enables and configures. Privacy: accounts (passwords
+    # stored hashed in the SQLite database), documents and media
+    # stay on this NAS; anyone who can read the app data folder
+    # can read them, so keep the LAN trusted and back the folder
+    # up. This is disclosed in the .lang in all 26 languages.
+    healthcheck:
+      # The front page answers 200 once Granian and Django are
+      # up; it needs no account. The image ships curl (verified
+      # in the image inspection). Proxy variables are unset
+      # first so the probe always goes directly to loopback even
+      # if the host environment defines a proxy. First boot
+      # takes several minutes (database migrations and the
+      # JavaScript asset build), hence the long start period.
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fsS http://127.0.0.1:8000/ > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 600s
+
+x-app-meta:
+  web:
+    port: 19197
+    protocol: http
